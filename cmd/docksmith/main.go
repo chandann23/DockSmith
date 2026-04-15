@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,13 +14,43 @@ import (
 	"docksmith/internal/runtime"
 )
 
+// resolveHomeDir returns the invoking user's home directory.
+// When run via `sudo`, os.UserHomeDir() returns /root, which is wrong.
+// We check SUDO_USER and look up the real home from /etc/passwd instead.
+func resolveHomeDir() string {
+	if sudoUser := os.Getenv("SUDO_USER"); sudoUser != "" {
+		if home := lookupHomeFromPasswd(sudoUser); home != "" {
+			return home
+		}
+	}
+	home, _ := os.UserHomeDir()
+	return home
+}
+
+func lookupHomeFromPasswd(username string) string {
+	f, err := os.Open("/etc/passwd")
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		fields := strings.Split(scanner.Text(), ":")
+		// format: user:pass:uid:gid:gecos:home:shell
+		if len(fields) >= 6 && fields[0] == username {
+			return fields[5]
+		}
+	}
+	return ""
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		fmt.Println("Usage: docksmith <build|images|rmi|run|import>")
 		os.Exit(1)
 	}
 
-	homeDir, _ := os.UserHomeDir()
+	homeDir := resolveHomeDir()
 	storeDir := filepath.Join(homeDir, ".docksmith")
 	store := image.NewStore(storeDir)
 	if err := store.Init(); err != nil {

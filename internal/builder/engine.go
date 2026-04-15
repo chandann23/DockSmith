@@ -40,7 +40,11 @@ func assembleTempRootFS(store *image.Store, layerList []image.LayerEntry) (strin
 		return "", err
 	}
 	for _, l := range layerList {
-		layers.ExtractTar(store.LayerPath(l.Digest), tempDir)
+		tarPath := store.LayerPath(l.Digest)
+		if err := layers.ExtractTar(tarPath, tempDir); err != nil {
+			os.RemoveAll(tempDir)
+			return "", fmt.Errorf("extracting layer %s: %w", l.Digest[:20], err)
+		}
 	}
 	return tempDir, nil
 }
@@ -49,6 +53,11 @@ func snapshotFilesystem(rootFS string) (map[string]string, error) {
 	snapshot := make(map[string]string)
 	filepath.WalkDir(rootFS, func(path string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
+			return nil
+		}
+		// Skip symlinks to avoid hashing issues
+		info, err := os.Lstat(path)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
 			return nil
 		}
 		rel, _ := filepath.Rel(rootFS, path)
@@ -102,6 +111,9 @@ func (e *Engine) Build(opts BuildOptions) error {
 				}
 			}
 			workDir = baseManifest.Config.WorkingDir
+			if workDir == "" {
+				workDir = "/"
+			}
 			prevLayerDigest = baseManifest.Digest
 
 		case parser.WORKDIR:
@@ -117,7 +129,11 @@ func (e *Engine) Build(opts BuildOptions) error {
 
 		case parser.COPY:
 			stepStart := time.Now()
-			parsed, _ := parser.ParseCOPY(inst.Args)
+			fmt.Fprintf(opts.Stdout, "Step %d/%d : %s %s", stepNum, total, inst.Type, inst.Args)
+			parsed, err := parser.ParseCOPY(inst.Args)
+			if err != nil {
+				return err
+			}
 
 			sources, _ := GlobFiles(opts.Context, parsed.Src)
 			fileHashes := make(map[string]string)
@@ -137,7 +153,6 @@ func (e *Engine) Build(opts BuildOptions) error {
 			cachedLayer := e.cache.Lookup(cacheKey)
 
 			if cachedLayer != "" && !opts.NoCache && !cacheMiss && e.store.LayerExists(cachedLayer) {
-				fmt.Fprintf(opts.Stdout, "Step %d/%d : %s %s [CACHE HIT] %.2fs\n", stepNum, total, inst.Type, inst.Args, time.Since(stepStart).Seconds())
 				fi, _ := os.Stat(e.store.LayerPath(cachedLayer))
 				layerList = append(layerList, image.LayerEntry{
 					Digest:    cachedLayer,
@@ -145,41 +160,86 @@ func (e *Engine) Build(opts BuildOptions) error {
 					CreatedBy: "COPY " + inst.Args,
 				})
 				prevLayerDigest = cachedLayer
+				fmt.Fprintf(opts.Stdout, " [CACHE HIT] %.2fs\n", time.Since(stepStart).Seconds())
 				continue
 			}
 
 			cacheMiss = true
-			tempFS, _ := assembleTempRootFS(e.store, layerList)
+			tempFS, err := assembleTempRootFS(e.store, layerList)
+			if err != nil {
+				fmt.Fprintln(opts.Stdout)
+				return fmt.Errorf("COPY: assembling rootfs: %w", err)
+			}
 
-			destDir := filepath.Join(tempFS, workDir, parsed.Dest)
-			os.MkdirAll(filepath.Dir(destDir), 0755)
+			// Build the list of tar entries for this COPY layer.
+			// The dest path inside the image is always absolute.
+			dest := parsed.Dest
+			if !filepath.IsAbs(dest) {
+				dest = filepath.Join(workDir, dest)
+			}
 
 			var entries []TarEntry
-			for _, src := range sources {
-				fi, _ := os.Stat(filepath.Join(opts.Context, src))
-				archPath := filepath.Join(workDir, parsed.Dest)
-				if fi.IsDir() {
-					archPath = filepath.Join(workDir, parsed.Dest, filepath.Base(src))
-				} else if strings.HasSuffix(parsed.Dest, "/") {
-					archPath = filepath.Join(workDir, parsed.Dest, filepath.Base(src))
+
+			// Always ensure the destination directory itself exists in the layer
+			destDir := dest
+			if len(sources) == 1 {
+				// If dest doesn't end with /, and src is a file, dest is the file path
+				srcInfo, _ := os.Stat(filepath.Join(opts.Context, sources[0]))
+				if srcInfo != nil && !srcInfo.IsDir() && !strings.HasSuffix(parsed.Dest, "/") {
+					destDir = filepath.Dir(dest)
 				}
+			}
+
+			// Add parent directory entries all the way up
+			for d := destDir; d != "/" && d != "."; d = filepath.Dir(d) {
 				entries = append(entries, TarEntry{
-					ArchivePath: archPath,
-					HostPath:    filepath.Join(opts.Context, src),
-					IsDir:       fi.IsDir(),
-					Mode:        fi.Mode(),
+					ArchivePath: d,
+					IsDir:       true,
+					Mode:        0755,
 				})
 			}
 
-			digest, size, err := CreateLayerTar(entries, filepath.Join(e.store.LayersDir(), "temp.tar"))
+			for _, src := range sources {
+				srcPath := filepath.Join(opts.Context, src)
+				srcInfo, err := os.Stat(srcPath)
+				if err != nil {
+					continue
+				}
+
+				var archPath string
+				if srcInfo.IsDir() || strings.HasSuffix(parsed.Dest, "/") {
+					archPath = filepath.Join(dest, filepath.Base(src))
+				} else {
+					archPath = dest
+				}
+
+				if srcInfo.IsDir() {
+					// Recursively add all files in the directory
+					dirEntries, _ := CollectDirEntries(srcPath, archPath)
+					entries = append(entries, dirEntries...)
+				} else {
+					entries = append(entries, TarEntry{
+						ArchivePath: archPath,
+						HostPath:    srcPath,
+						IsDir:       false,
+						Mode:        srcInfo.Mode(),
+					})
+				}
+			}
+
+			layerPath := filepath.Join(e.store.LayersDir(), "copy-layer.tar")
+			digest, size, err := CreateLayerTar(entries, layerPath)
 			if err != nil {
+				os.RemoveAll(tempFS)
+				fmt.Fprintln(opts.Stdout)
+				return fmt.Errorf("COPY: creating layer tar: %w", err)
+			}
+
+			finalPath := e.store.LayerPath(digest)
+			if err := os.Rename(layerPath, finalPath); err != nil {
 				os.RemoveAll(tempFS)
 				return err
 			}
-
-			os.Rename(filepath.Join(e.store.LayersDir(), "temp.tar"), e.store.LayerPath(digest))
-
-			fmt.Fprintf(opts.Stdout, "Step %d/%d : %s %s [CACHE MISS] %.2fs\n", stepNum, total, inst.Type, inst.Args, time.Since(stepStart).Seconds())
 
 			layerList = append(layerList, image.LayerEntry{
 				Digest:    digest,
@@ -189,9 +249,12 @@ func (e *Engine) Build(opts BuildOptions) error {
 			prevLayerDigest = digest
 			e.cache.Store(cacheKey, digest)
 			os.RemoveAll(tempFS)
+			fmt.Fprintf(opts.Stdout, " [CACHE MISS] %.2fs\n", time.Since(stepStart).Seconds())
 
 		case parser.RUN:
 			stepStart := time.Now()
+			fmt.Fprintf(opts.Stdout, "Step %d/%d : %s %s", stepNum, total, inst.Type, inst.Args)
+
 			keyInput := cache.CacheKeyInput{
 				PrevLayerDigest: prevLayerDigest,
 				Instruction:     fmt.Sprintf("RUN %s", inst.Args),
@@ -203,7 +266,6 @@ func (e *Engine) Build(opts BuildOptions) error {
 			cachedLayer := e.cache.Lookup(cacheKey)
 
 			if cachedLayer != "" && !opts.NoCache && !cacheMiss && e.store.LayerExists(cachedLayer) {
-				fmt.Fprintf(opts.Stdout, "Step %d/%d : %s %s [CACHE HIT] %.2fs\n", stepNum, total, inst.Type, inst.Args, time.Since(stepStart).Seconds())
 				fi, _ := os.Stat(e.store.LayerPath(cachedLayer))
 				layerList = append(layerList, image.LayerEntry{
 					Digest:    cachedLayer,
@@ -211,11 +273,17 @@ func (e *Engine) Build(opts BuildOptions) error {
 					CreatedBy: "RUN " + inst.Args,
 				})
 				prevLayerDigest = cachedLayer
+				fmt.Fprintf(opts.Stdout, " [CACHE HIT] %.2fs\n", time.Since(stepStart).Seconds())
 				continue
 			}
 
 			cacheMiss = true
-			tempFS, _ := assembleTempRootFS(e.store, layerList)
+			tempFS, err := assembleTempRootFS(e.store, layerList)
+			if err != nil {
+				fmt.Fprintln(opts.Stdout)
+				return fmt.Errorf("RUN: assembling rootfs: %w", err)
+			}
+			// Ensure workdir exists in the rootfs
 			os.MkdirAll(filepath.Join(tempFS, workDir), 0755)
 
 			before, _ := snapshotFilesystem(tempFS)
@@ -234,10 +302,11 @@ func (e *Engine) Build(opts BuildOptions) error {
 				Stderr:     os.Stderr,
 			}
 
-			exitCode, err := runtime.RunIsolated(runOpts)
-			if err != nil || exitCode != 0 {
+			exitCode, runErr := runtime.RunIsolated(runOpts)
+			if runErr != nil || exitCode != 0 {
 				os.RemoveAll(tempFS)
-				return fmt.Errorf("command failed with exit code %d: %v", exitCode, err)
+				fmt.Fprintln(opts.Stdout)
+				return fmt.Errorf("RUN %q failed (exit %d): %v", inst.Args, exitCode, runErr)
 			}
 
 			after, _ := snapshotFilesystem(tempFS)
@@ -246,10 +315,14 @@ func (e *Engine) Build(opts BuildOptions) error {
 			for rel, hAfter := range after {
 				hBefore, ok := before[rel]
 				if !ok || hBefore != hAfter {
-					fi, _ := os.Stat(filepath.Join(tempFS, rel))
+					fullPath := filepath.Join(tempFS, rel)
+					fi, statErr := os.Lstat(fullPath)
+					if statErr != nil {
+						continue
+					}
 					curEntries = append(curEntries, TarEntry{
 						ArchivePath: "/" + rel,
-						HostPath:    filepath.Join(tempFS, rel),
+						HostPath:    fullPath,
 						IsDir:       fi.IsDir(),
 						Mode:        fi.Mode(),
 					})
@@ -259,22 +332,27 @@ func (e *Engine) Build(opts BuildOptions) error {
 			var digest string
 			var size int64
 			if len(curEntries) > 0 {
-				digest, size, _ = CreateLayerTar(curEntries, filepath.Join(e.store.LayersDir(), "temp.tar"))
-				os.Rename(filepath.Join(e.store.LayersDir(), "temp.tar"), e.store.LayerPath(digest))
+				layerPath := filepath.Join(e.store.LayersDir(), "run-layer.tar")
+				digest, size, err = CreateLayerTar(curEntries, layerPath)
+				if err != nil {
+					os.RemoveAll(tempFS)
+					return err
+				}
+				os.Rename(layerPath, e.store.LayerPath(digest))
 			} else {
-				// Empty tar
+				// Empty layer tar
 				tmp, _ := os.CreateTemp(e.store.LayersDir(), "empty-*.tar")
 				hw := sha256.New()
 				mw := io.MultiWriter(tmp, hw)
 				tw := tar.NewWriter(mw)
 				tw.Close()
 				digest = fmt.Sprintf("sha256:%x", hw.Sum(nil))
-				size = 1024 // approx empty tar size
+				size = 0
 				tmp.Close()
-				os.Rename(tmp.Name(), e.store.LayerPath(digest))
+				finalPath := e.store.LayerPath(digest)
+				os.Rename(tmp.Name(), finalPath)
 			}
 
-			fmt.Fprintf(opts.Stdout, "Step %d/%d : %s %s [CACHE MISS] %.2fs\n", stepNum, total, inst.Type, inst.Args, time.Since(stepStart).Seconds())
 			layerList = append(layerList, image.LayerEntry{
 				Digest:    digest,
 				Size:      size,
@@ -283,6 +361,7 @@ func (e *Engine) Build(opts BuildOptions) error {
 			prevLayerDigest = digest
 			e.cache.Store(cacheKey, digest)
 			os.RemoveAll(tempFS)
+			fmt.Fprintf(opts.Stdout, " [CACHE MISS] %.2fs\n", time.Since(stepStart).Seconds())
 		}
 	}
 
